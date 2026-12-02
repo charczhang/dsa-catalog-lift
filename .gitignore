@@ -1,0 +1,18 @@
+# Pipeline outputs and run state
+output_folder/
+work_dirs/
+.snakemake/
+logs/*
+!logs/.gitkeep
+
+# Built by the pipeline: GRCh38 minimap2 indexes , GRCh38 gaps, catalog flanks
+reference/
+
+# Python
+__pycache__/
+*.pyc
+
+# Local run configs (keep the example)
+configs/*.yaml
+!configs/example.yaml
+!configs/resources.yaml

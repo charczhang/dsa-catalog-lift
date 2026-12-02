@@ -1,0 +1,18 @@
+cff-version: 1.2.0
+message: "If you use this software, please cite it as below."
+title: "Lifting a GRCh38 tandem repeat catalog to donor-specific assembly haplotypes"
+version: "1.0"
+license: MIT
+type: software
+authors:
+  - family-names: Zhang
+    given-names: Charlotte
+    affiliation: "Department of Biomedical Informatics, Harvard Medical School, Boston, MA, USA"
+    orcid: "https://orcid.org/0009-0000-4974-4463"
+keywords:
+  - short tandem repeats
+  - donor-specific assembly
+  - coordinate liftover
+  - minimap2
+  - TRGT
+  - Snakemake

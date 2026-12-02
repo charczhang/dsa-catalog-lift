@@ -1,0 +1,15 @@
+# Software used for the published catalogs (exact versions).
+# Create with: conda env create -f environment.yml   (then: conda activate dsa-catalog-lift)
+name: dsa-catalog-lift
+channels:
+  - conda-forge
+  - bioconda
+  - nodefaults
+dependencies:
+  - python=3.14.8
+  - numpy=2.5.4
+  - pyyaml
+  - minimap2=2.31        # 2.31-r1302
+  - samtools=1.24
+  - snakemake=9.27.1
+  - snakemake-executor-plugin-slurm=2.8.0

@@ -1,0 +1,708 @@
+# Convert a GRCh38 TR catalog to DSA haplotype coordinates using direct haplotype-to-GRCh38 alignments.
+# Release v1.0; see ../README.md.
+#
+# Step 1: align each DSA haplotype to GRCh38 with minimap2, summarize the alignments, and keep
+# only the 1:1 part (each GRCh38 base maps to at most one haplotype base and vice versa).
+#
+# Outputs:
+#   <reference_dir>/<GRCh38 name>.<preset>.mmi                       minimap2 index of GRCh38, shared by all runs
+#   <output_dir>/<run_name>/<sample>/0_haplotypes/<sample>_haplotype{1,2}.fa.fai
+#   <output_dir>/<run_name>/<sample>/1_alignments/<sample>_haplotype{1,2}.paf
+#   <output_dir>/<run_name>/<sample>/1_alignments/<sample>_haplotype{1,2}.summary.tsv
+#   <output_dir>/<run_name>/alignment_summary.tsv        one row per sample and haplotype
+#   <output_dir>/<run_name>/<sample>/1_alignments/<sample>_haplotype{1,2}.one_to_one.bed
+#       1:1 gapless aligned blocks (GRCh38 <-> haplotype coordinates, strand, segment, MAPQ, divergence)
+#   <output_dir>/<run_name>/<sample>/1_alignments/<sample>_haplotype{1,2}.non_one_to_one.bed
+#       every other GRCh38 base, labelled with why it is not 1:1
+#
+# Step 2: lift each catalog locus by its flanks through the 1:1 blocks.
+#   <output_dir>/<run_name>/<sample>/2_catalog/<sample>_converted_haplotype{1,2}.bed
+#       4 columns, motifs on the contig's strand (TRGT input)
+#   <output_dir>/<run_name>/<sample>/2_catalog/<sample>_converted_haplotype{1,2}.stranded.bed
+#       6 columns, original motifs + strand
+#   <output_dir>/<run_name>/<sample>/2_catalog/<sample>_unconverted_haplotype{1,2}.bed
+#       "#reason" + original GRCh38 line
+#   <output_dir>/<run_name>/<sample>/2_catalog/<sample>_lift_details_haplotype{1,2}.tsv
+#       one row per locus: status, lengths, net change, largest indel, each indel as type:size:class
+#
+# Step 3: independent check by flank sequence. The GRCh38 flanks of every locus are mapped directly to the haplotype;
+# a locus is confident when this agrees with step 2.
+#   <reference_dir>/<catalog name>.flanks<flank>.fa                 GRCh38 flanks of every locus, shared by all runs
+#   <output_dir>/<run_name>/<sample>/3_flank_check/<sample>_haplotype{1,2}.flanks<flank>.paf
+#   <output_dir>/<run_name>/<sample>/3_flank_check/<sample>_flank_check_haplotype{1,2}.tsv
+#       one row per locus: step 2 vs step 3, flank details, confident yes/no
+#   <output_dir>/<run_name>/<sample>/3_flank_check/<sample>_disagreements_haplotype{1,2}.tsv
+#   <output_dir>/<run_name>/<sample>/3_flank_check/<sample>_confident_haplotype{1,2}.bed
+#       4-column BED of confident loci, motifs on the contig's strand
+#
+# Step 4: flag, don't force. Every reason not to trust a locus's coordinate, plus region labels.
+#   <reference_dir>/<GRCh38 name>.gaps.bed
+#   <output_dir>/<run_name>/<sample>/0_haplotypes/<sample>_haplotype{1,2}.gaps.bed
+#       runs of N in GRCh38 and in each haplotype
+#   <output_dir>/<run_name>/<sample>/4_flags/<sample>_flags_haplotype{1,2}.tsv
+#
+# Step 5: QC of every converted locus (round trip back to GRCh38, flanks and motif present), and the final catalog.
+#   <reference_dir>/<GRCh38 name>.map-hifi.mmi                      minimap2 index of GRCh38 for the round trip
+#   <output_dir>/<run_name>/<sample>/5_qc/<sample>_haplotype{1,2}.hapflanks<flank>.fa / .roundtrip.paf
+#   <output_dir>/<run_name>/<sample>/5_qc/<sample>_qc_haplotype{1,2}.tsv
+#
+# Final outputs, one pair per haplotype:
+#   <output_dir>/<run_name>/<sample>/6_final/<sample>_final_haplotype{1,2}.bed
+#       FINAL CATALOG: converted loci in haplotype coordinates, 4 columns, motifs on the contig's strand (TRGT input)
+#   <output_dir>/<run_name>/<sample>/6_final/<sample>_unmapped_haplotype{1,2}.bed
+#       every other catalog locus: "#reason" (step 4 flags or failed step 5 checks) + original GRCh38 line
+#   <output_dir>/<run_name>/final_summary.tsv                       loci kept at each step, per sample and haplotype
+#   <output_dir>/<run_name>/run_info.tsv                            pipeline version, minimap2 preset and every setting
+#       used (defaults filled in), each sample's haplotype FASTAs, catalog md5 and software versions
+#
+# Usage (from the pipeline directory, in the conda environment from ../environment.yml):
+#   snakemake -s snakemake/Snakefile --configfile configs/<run>.yaml configs/resources.yaml --directory work_dirs/<run> -n   # dry run
+#   sbatch run_snakemake.slurm configs/<run>.yaml                                                     # Slurm controller job
+#
+# Required config keys:
+#   GRCh38_fa:        GRCh38 FASTA the haplotypes are aligned to
+#   catalog_bed:      GRCh38 TR catalog BED (chrom, start, end, ID=...;MOTIFS=...;STRUC=...)
+#   dsas:             each DSA's two haplotype FASTAs, as {sample: {haplotype1: FASTA, haplotype2: FASTA}}.
+#                     If a FASTA's contigs have PanSN names (<sample>#<haplotype>#<contig>), the haplotype number must
+#                     match the slot the file is listed under.
+#   resources:        per-rule threads, mem_mb, runtime and slurm_partition (configs/resources.yaml)
+# Optional config keys:
+#   minimap2_preset:  asm5 (default) or asm10 / asm20 for more divergent haplotypes; recorded in run_info.tsv
+#   run_name:         name for the output subfolder [dsa_lift]
+#   output_dir:       base output directory [<pipeline dir>/output_folder]
+#   log_dir:          base log directory [<pipeline dir>/logs]
+#   reference_dir:    where the files shared by all runs are written: the GRCh38 minimap2 indexes, the GRCh38 gap
+#                     list and the catalog flanks [<pipeline dir>/reference]
+#   one_to_one:       min_mapq [5] and min_length [10000] of alignments used for 1:1 blocks
+#   lift:             max_anchor_shift [10], max_shift_distance [100], min_classify_length [20],
+#                     str_min_motif_fraction [0.8], str_min_period_match [0.85], min_periodicity [0.55],
+#                     max_period [100], max_hifi_length [10000] for scripts/lift_catalog.py
+#   flank_check:      flank [500], min_mapq [20], near_equal_ratio [0.95], max_divergence [0.02],
+#                     min_coverage [0.9], max_span [10000], tolerance [10], max_bracket_extra [50]
+#                     for scripts/flank_check.py
+#   flags:            contig_end_distance [10000], gap_distance [10000], GRCh38_gap_distance [500],
+#                     annotation_window [500], annotations {name: GRCh38 BED} (region labels; default: the segdup and
+#                     satellite BEDs in annotations/, {} for none) for scripts/flag_loci.py
+#   qc:               min_mapq [20], near_equal_ratio [0.95], max_divergence [0.02], min_coverage [0.9],
+#                     tolerance [10], flank_check_length [10], max_flank_edits [2] for scripts/qc_loci.py
+
+import glob
+import json
+import os
+import re
+
+BASE_DIR = os.path.dirname(os.path.abspath(workflow.basedir))
+RUN = config.get("run_name", "dsa_lift")
+OUT = os.path.join(config.get("output_dir", os.path.join(BASE_DIR, "output_folder")), RUN)
+LOG = os.path.join(config.get("log_dir", os.path.join(BASE_DIR, "logs")), RUN)
+REF_DIR = config.get("reference_dir", os.path.join(BASE_DIR, "reference"))
+PIPELINE_VERSION = "1.0"
+PRESET = config.get("minimap2_preset", "asm5")
+GRCH38_NAME = re.sub(r"\.(fa|fasta|fna)$", "", os.path.basename(config["GRCh38_fa"]))
+
+if "resources" not in config:
+    raise ValueError("No 'resources' in config; add ../configs/resources.yaml to --configfile")
+RES = config["resources"]
+RETRY_MULTIPLIER = config.get("retry_multiplier", 2)
+PARTITION_LIMITS = config.get("partition_limits", {})
+FALLBACK_PARTITION = config.get("fallback_partition", "medium")
+ONE_TO_ONE = config.get("one_to_one", {})
+LIFT = config.get("lift", {})
+FLANK_CHECK = config.get("flank_check", {})
+FLANK = FLANK_CHECK.get("flank", 500)
+CATALOG_NAME = re.sub(r"\.bed$", "", os.path.basename(config["catalog_bed"]))
+FLAGS = config.get("flags", {})
+# Region labels for step 4: the BEDs shipped in annotations/ unless the config lists others ({} for none)
+ANNOTATIONS = FLAGS["annotations"] if "annotations" in FLAGS else {
+    "segdup": os.path.join(BASE_DIR, "annotations", "GRCh38_segdups_ucsc.bed"),
+    "satellite": os.path.join(BASE_DIR, "annotations", "GRCh38_satellites_ucsc.bed"),
+}
+QC = config.get("qc", {})
+
+
+def scaled(rule_name, key):
+    """Resource that grows by RETRY_MULTIPLIER on each retry (attempt 1 uses the configured value)."""
+    def get(wildcards, attempt):
+        return int(RES[rule_name][key] * RETRY_MULTIPLIER ** (attempt - 1))
+    return get
+
+
+def partition(rule_name):
+    """Keep only the configured partitions whose limits fit this attempt's threads, mem_mb and runtime."""
+    def get(wildcards, threads, attempt):
+        request = {
+            "max_threads": threads,
+            "max_mem_mb": scaled(rule_name, "mem_mb")(wildcards, attempt),
+            "max_runtime": scaled(rule_name, "runtime")(wildcards, attempt),
+        }
+        fits = [
+            p for p in RES[rule_name]["slurm_partition"].split(",")
+            if all(request[k] <= v for k, v in PARTITION_LIMITS.get(p, {}).items())
+        ]
+        return ",".join(fits) if fits else FALLBACK_PARTITION
+    return get
+
+
+# Each DSA's two haplotype FASTAs, listed explicitly in the config:
+#   dsas:
+#     <sample>:
+#       haplotype1: <FASTA>
+#       haplotype2: <FASTA>
+# Safeguard: if a FASTA's first contig has a PanSN name (<sample>#<haplotype>#<contig>), its haplotype number must
+# match the slot the file is listed under, so swapped files are caught. Other contig names are not checked.
+PANSN = re.compile(r"^[^#\s]+#(\d+)#")
+
+
+def check_haplotype_fasta(sample, hap, fasta):
+    """Stop with a clear message if the FASTA is missing, not an uncompressed FASTA, or PanSN-named for the other haplotype."""
+    if not os.path.isfile(fasta):
+        raise ValueError(f"dsas: {sample} haplotype{hap}: file not found: {fasta}")
+    with open(fasta, "rb") as f:
+        header = f.readline().decode(errors="replace")
+    if not header.startswith(">"):
+        raise ValueError(f"dsas: {sample} haplotype{hap}: not an uncompressed FASTA (first line {header[:40]!r}): {fasta}")
+    m = PANSN.match(header[1:])
+    if m and m.group(1) != hap:
+        contig = header[1:].split(maxsplit=1)[0]
+        raise ValueError(f"dsas: {sample}: {fasta} is listed as haplotype{hap}, but its contigs are named for haplotype "
+                         f"{m.group(1)} ({contig}). Check whether haplotype1 and haplotype2 are swapped.")
+
+
+# sample -> {hap: FASTA}
+HAPLOTYPES = {}
+for sample, fastas in config["dsas"].items():
+    sample = str(sample)
+    if not re.fullmatch(r"[^/\s]+", sample):
+        raise ValueError(f"dsas: sample name {sample!r} must not contain '/' or spaces")
+    if not isinstance(fastas, dict) or set(fastas) != {"haplotype1", "haplotype2"}:
+        raise ValueError(f"dsas: {sample} must have exactly two entries, haplotype1 and haplotype2; found {fastas!r}")
+    haps = {"1": str(fastas["haplotype1"]), "2": str(fastas["haplotype2"])}
+    if os.path.realpath(haps["1"]) == os.path.realpath(haps["2"]):
+        raise ValueError(f"dsas: {sample}: haplotype1 and haplotype2 are the same file: {haps['1']}")
+    for hap, fasta in haps.items():
+        check_haplotype_fasta(sample, hap, fasta)
+    HAPLOTYPES[sample] = haps
+
+SAMPLES = list(HAPLOTYPES)
+
+wildcard_constraints:
+    sample=r"[^/]+",
+    hap=r"[12]",
+
+
+rule all:
+    input:
+        expand(f"{OUT}/{{sample}}/1_alignments/{{sample}}_haplotype{{hap}}.paf", sample=SAMPLES, hap=["1", "2"]),
+        f"{OUT}/alignment_summary.tsv",
+        expand(f"{OUT}/{{sample}}/1_alignments/{{sample}}_haplotype{{hap}}.{{kind}}.bed",
+               sample=SAMPLES, hap=["1", "2"], kind=["one_to_one", "non_one_to_one"]),
+        expand(f"{OUT}/{{sample}}/2_catalog/{{sample}}_{{kind}}_haplotype{{hap}}{{ext}}",
+               sample=SAMPLES, hap=["1", "2"], kind=["converted"], ext=[".bed", ".stranded.bed"]),
+        expand(f"{OUT}/{{sample}}/2_catalog/{{sample}}_unconverted_haplotype{{hap}}.bed", sample=SAMPLES, hap=["1", "2"]),
+        expand(f"{OUT}/{{sample}}/2_catalog/{{sample}}_lift_details_haplotype{{hap}}.tsv", sample=SAMPLES, hap=["1", "2"]),
+        expand(f"{OUT}/{{sample}}/3_flank_check/{{sample}}_{{kind}}_haplotype{{hap}}.{{ext}}",
+               sample=SAMPLES, hap=["1", "2"], kind=["flank_check", "disagreements"], ext=["tsv"]),
+        expand(f"{OUT}/{{sample}}/3_flank_check/{{sample}}_confident_haplotype{{hap}}.bed", sample=SAMPLES, hap=["1", "2"]),
+        expand(f"{OUT}/{{sample}}/4_flags/{{sample}}_flags_haplotype{{hap}}.tsv", sample=SAMPLES, hap=["1", "2"]),
+        expand(f"{OUT}/{{sample}}/5_qc/{{sample}}_qc_haplotype{{hap}}.tsv", sample=SAMPLES, hap=["1", "2"]),
+        expand(f"{OUT}/{{sample}}/6_final/{{sample}}_{{kind}}_haplotype{{hap}}.bed",
+               sample=SAMPLES, hap=["1", "2"], kind=["final", "unmapped"]),
+        f"{OUT}/final_summary.tsv",
+        f"{OUT}/run_info.tsv",
+
+
+# The index depends on the preset (k-mer and window sizes), so it is built per preset and shared by all runs
+rule index_GRCh38:
+    input:
+        fa=config["GRCh38_fa"],
+    output:
+        mmi=f"{REF_DIR}/{GRCH38_NAME}.{PRESET}.mmi",
+    log:
+        f"{LOG}/index_GRCh38.{PRESET}.log",
+    threads: RES["index_GRCh38"]["threads"]
+    resources:
+        mem_mb=scaled("index_GRCh38", "mem_mb"),
+        runtime=scaled("index_GRCh38", "runtime"),
+        slurm_partition=partition("index_GRCh38"),
+    shell:
+        "minimap2 -x {PRESET} -t {threads} -d {output.mmi} {input.fa} 2> {log}"
+
+
+# Base-level alignment (-c, with the cs difference string) of one haplotype to GRCh38; primary and
+# supplementary alignments only (--secondary=no)
+rule align_GRCh38:
+    input:
+        mmi=rules.index_GRCh38.output.mmi,
+        fa=lambda wc: HAPLOTYPES[wc.sample][wc.hap],
+    output:
+        paf=f"{OUT}/{{sample}}/1_alignments/{{sample}}_haplotype{{hap}}.paf",
+    log:
+        f"{LOG}/{{sample}}/align_GRCh38_haplotype{{hap}}.log",
+    threads: RES["align_GRCh38"]["threads"]
+    resources:
+        mem_mb=scaled("align_GRCh38", "mem_mb"),
+        runtime=scaled("align_GRCh38", "runtime"),
+        slurm_partition=partition("align_GRCh38"),
+    shell:
+        "minimap2 -cx {PRESET} --cs --secondary=no -t {threads} {input.mmi} {input.fa} > {output.paf} 2> {log}"
+
+
+# The DSA directories are read-only, so the haplotype FASTA index lives with the outputs
+rule index_haplotype:
+    input:
+        fa=lambda wc: HAPLOTYPES[wc.sample][wc.hap],
+    output:
+        fai=f"{OUT}/{{sample}}/0_haplotypes/{{sample}}_haplotype{{hap}}.fa.fai",
+    log:
+        f"{LOG}/{{sample}}/index_haplotype{{hap}}.log",
+    threads: RES["index_haplotype"]["threads"]
+    resources:
+        mem_mb=scaled("index_haplotype", "mem_mb"),
+        runtime=scaled("index_haplotype", "runtime"),
+        slurm_partition=partition("index_haplotype"),
+    shell:
+        "samtools faidx --fai-idx {output.fai} {input.fa} 2> {log}"
+
+
+# Divergence, MAPQ and aligned fractions for one haplotype, to document that the preset suits the data
+rule summarize_alignment:
+    input:
+        paf=rules.align_GRCh38.output.paf,
+        hap_fai=rules.index_haplotype.output.fai,
+        ref=config["GRCh38_fa"],
+        ref_fai=config["GRCh38_fa"] + ".fai",
+    output:
+        tsv=f"{OUT}/{{sample}}/1_alignments/{{sample}}_haplotype{{hap}}.summary.tsv",
+    params:
+        script=os.path.join(BASE_DIR, "scripts", "summarize_paf.py"),
+    log:
+        f"{LOG}/{{sample}}/summarize_alignment_haplotype{{hap}}.log",
+    threads: RES["summarize_alignment"]["threads"]
+    resources:
+        mem_mb=scaled("summarize_alignment", "mem_mb"),
+        runtime=scaled("summarize_alignment", "runtime"),
+        slurm_partition=partition("summarize_alignment"),
+    shell:
+        "python {params.script} --paf {input.paf} --hap-fai {input.hap_fai} --ref-fai {input.ref_fai}"
+        " --ref-fasta {input.ref} --sample {wildcards.sample} --haplotype {wildcards.hap} --preset {PRESET}"
+        " --output {output.tsv} 2> {log}"
+
+
+rule alignment_summary:
+    input:
+        expand(f"{OUT}/{{sample}}/1_alignments/{{sample}}_haplotype{{hap}}.summary.tsv",
+               sample=SAMPLES, hap=["1", "2"]),
+    output:
+        f"{OUT}/alignment_summary.tsv",
+    localrule: True
+    run:
+        with open(output[0], "w") as out:
+            for i, path in enumerate(input):
+                with open(path) as f:
+                    header, row = f.readline(), f.readline()
+                if i == 0:
+                    out.write(header)
+                out.write(row)
+
+
+# Keep only the 1:1 part of each alignment; inversion, low-MAPQ, short and multiply aligned regions are labelled
+rule one_to_one:
+    input:
+        paf=rules.align_GRCh38.output.paf,
+        ref_fai=config["GRCh38_fa"] + ".fai",
+    output:
+        blocks=f"{OUT}/{{sample}}/1_alignments/{{sample}}_haplotype{{hap}}.one_to_one.bed",
+        non_one_to_one=f"{OUT}/{{sample}}/1_alignments/{{sample}}_haplotype{{hap}}.non_one_to_one.bed",
+    params:
+        script=os.path.join(BASE_DIR, "scripts", "one_to_one.py"),
+        min_mapq=ONE_TO_ONE.get("min_mapq", 5),
+        min_length=ONE_TO_ONE.get("min_length", 10000),
+    log:
+        f"{LOG}/{{sample}}/one_to_one_haplotype{{hap}}.log",
+    threads: RES["one_to_one"]["threads"]
+    resources:
+        mem_mb=scaled("one_to_one", "mem_mb"),
+        runtime=scaled("one_to_one", "runtime"),
+        slurm_partition=partition("one_to_one"),
+    shell:
+        "python {params.script} --paf {input.paf} --ref-fai {input.ref_fai}"
+        " --blocks {output.blocks} --non-one-to-one {output.non_one_to_one}"
+        " --min-mapq {params.min_mapq} --min-length {params.min_length} 2> {log}"
+
+
+# Step 2: lift each catalog locus by its flanks through the 1:1 blocks
+rule lift_catalog:
+    input:
+        blocks=rules.one_to_one.output.blocks,
+        non_one_to_one=rules.one_to_one.output.non_one_to_one,
+        catalog=config["catalog_bed"],
+        ref=config["GRCh38_fa"],
+        ref_fai=config["GRCh38_fa"] + ".fai",
+        fa=lambda wc: HAPLOTYPES[wc.sample][wc.hap],
+        fai=rules.index_haplotype.output.fai,
+    output:
+        stranded=f"{OUT}/{{sample}}/2_catalog/{{sample}}_converted_haplotype{{hap}}.stranded.bed",
+        converted=f"{OUT}/{{sample}}/2_catalog/{{sample}}_converted_haplotype{{hap}}.bed",
+        unmapped=f"{OUT}/{{sample}}/2_catalog/{{sample}}_unconverted_haplotype{{hap}}.bed",
+        details=f"{OUT}/{{sample}}/2_catalog/{{sample}}_lift_details_haplotype{{hap}}.tsv",
+    params:
+        script=os.path.join(BASE_DIR, "scripts", "lift_catalog.py"),
+        max_anchor_shift=LIFT.get("max_anchor_shift", 10),
+        max_shift_distance=LIFT.get("max_shift_distance", 100),
+        min_classify_length=LIFT.get("min_classify_length", 20),
+        str_min_motif_fraction=LIFT.get("str_min_motif_fraction", 0.8),
+        str_min_period_match=LIFT.get("str_min_period_match", 0.85),
+        min_periodicity=LIFT.get("min_periodicity", 0.55),
+        max_period=LIFT.get("max_period", 100),
+        max_hifi_length=LIFT.get("max_hifi_length", 10000),
+    log:
+        f"{LOG}/{{sample}}/lift_catalog_haplotype{{hap}}.log",
+    threads: RES["lift_catalog"]["threads"]
+    resources:
+        mem_mb=scaled("lift_catalog", "mem_mb"),
+        runtime=scaled("lift_catalog", "runtime"),
+        slurm_partition=partition("lift_catalog"),
+    shell:
+        "python {params.script} --blocks {input.blocks} --non-one-to-one {input.non_one_to_one}"
+        " --catalog {input.catalog} --ref-fasta {input.ref} --hap-fasta {input.fa} --hap-fai {input.fai}"
+        " --stranded {output.stranded} --converted {output.converted} --unmapped {output.unmapped}"
+        " --details {output.details}"
+        " --max-anchor-shift {params.max_anchor_shift} --max-shift-distance {params.max_shift_distance}"
+        " --min-classify-length {params.min_classify_length} --str-min-motif-fraction {params.str_min_motif_fraction}"
+        " --str-min-period-match {params.str_min_period_match} --min-periodicity {params.min_periodicity}"
+        " --max-period {params.max_period} --max-hifi-length {params.max_hifi_length} 2> {log}"
+
+
+# Step 3: GRCh38 flanks of every catalog locus (independent of the sample, so shared by all runs)
+rule extract_flanks:
+    input:
+        catalog=config["catalog_bed"],
+        ref=config["GRCh38_fa"],
+        ref_fai=config["GRCh38_fa"] + ".fai",
+    output:
+        fa=f"{REF_DIR}/{CATALOG_NAME}.flanks{FLANK}.fa",
+    params:
+        script=os.path.join(BASE_DIR, "scripts", "extract_flanks.py"),
+    log:
+        f"{LOG}/extract_flanks{FLANK}.log",
+    threads: RES["extract_flanks"]["threads"]
+    resources:
+        mem_mb=scaled("extract_flanks", "mem_mb"),
+        runtime=scaled("extract_flanks", "runtime"),
+        slurm_partition=partition("extract_flanks"),
+    shell:
+        "python {params.script} --catalog {input.catalog} --ref-fasta {input.ref} --flank {FLANK}"
+        " --output {output.fa} 2> {log}"
+
+
+# Map the flanks directly to the haplotype; secondary alignments are kept to detect flanks with near-equal hits
+rule map_flanks:
+    input:
+        flanks=rules.extract_flanks.output.fa,
+        fa=lambda wc: HAPLOTYPES[wc.sample][wc.hap],
+    output:
+        paf=f"{OUT}/{{sample}}/3_flank_check/{{sample}}_haplotype{{hap}}.flanks{FLANK}.paf",
+    log:
+        f"{LOG}/{{sample}}/map_flanks_haplotype{{hap}}.log",
+    threads: RES["map_flanks"]["threads"]
+    resources:
+        mem_mb=scaled("map_flanks", "mem_mb"),
+        runtime=scaled("map_flanks", "runtime"),
+        slurm_partition=partition("map_flanks"),
+    shell:
+        "minimap2 -cx map-hifi --secondary=yes -N 5 -t {threads} {input.fa} {input.flanks} > {output.paf} 2> {log}"
+
+
+# Compare the flank placement with step 2; a locus is confident when the two agree
+rule flank_check:
+    input:
+        paf=rules.map_flanks.output.paf,
+        catalog=config["catalog_bed"],
+        details=rules.lift_catalog.output.details,
+        stranded=rules.lift_catalog.output.stranded,
+    output:
+        table=f"{OUT}/{{sample}}/3_flank_check/{{sample}}_flank_check_haplotype{{hap}}.tsv",
+        disagreements=f"{OUT}/{{sample}}/3_flank_check/{{sample}}_disagreements_haplotype{{hap}}.tsv",
+        confident=f"{OUT}/{{sample}}/3_flank_check/{{sample}}_confident_haplotype{{hap}}.bed",
+    params:
+        script=os.path.join(BASE_DIR, "scripts", "flank_check.py"),
+        min_mapq=FLANK_CHECK.get("min_mapq", 20),
+        near_equal_ratio=FLANK_CHECK.get("near_equal_ratio", 0.95),
+        max_divergence=FLANK_CHECK.get("max_divergence", 0.02),
+        min_coverage=FLANK_CHECK.get("min_coverage", 0.9),
+        max_span=FLANK_CHECK.get("max_span", 10000),
+        tolerance=FLANK_CHECK.get("tolerance", 10),
+        max_bracket_extra=FLANK_CHECK.get("max_bracket_extra", 50),
+    log:
+        f"{LOG}/{{sample}}/flank_check_haplotype{{hap}}.log",
+    threads: RES["flank_check"]["threads"]
+    resources:
+        mem_mb=scaled("flank_check", "mem_mb"),
+        runtime=scaled("flank_check", "runtime"),
+        slurm_partition=partition("flank_check"),
+    shell:
+        "python {params.script} --paf {input.paf} --catalog {input.catalog} --flank {FLANK}"
+        " --step2-details {input.details} --step2-stranded {input.stranded}"
+        " --table {output.table} --disagreements {output.disagreements} --confident {output.confident}"
+        " --min-mapq {params.min_mapq} --near-equal-ratio {params.near_equal_ratio}"
+        " --max-divergence {params.max_divergence} --min-coverage {params.min_coverage}"
+        " --max-span {params.max_span} --tolerance {params.tolerance}"
+        " --max-bracket-extra {params.max_bracket_extra} 2> {log}"
+
+
+# Step 4: runs of N (assembly gaps) in GRCh38 (shared) and in each haplotype
+rule find_GRCh38_gaps:
+    input:
+        fa=config["GRCh38_fa"],
+    output:
+        bed=f"{REF_DIR}/{GRCH38_NAME}.gaps.bed",
+    params:
+        script=os.path.join(BASE_DIR, "scripts", "find_gaps.py"),
+    log:
+        f"{LOG}/find_GRCh38_gaps.log",
+    threads: RES["find_gaps"]["threads"]
+    resources:
+        mem_mb=scaled("find_gaps", "mem_mb"),
+        runtime=scaled("find_gaps", "runtime"),
+        slurm_partition=partition("find_gaps"),
+    shell:
+        "python {params.script} --fasta {input.fa} --output {output.bed} 2> {log}"
+
+
+rule find_haplotype_gaps:
+    input:
+        fa=lambda wc: HAPLOTYPES[wc.sample][wc.hap],
+    output:
+        bed=f"{OUT}/{{sample}}/0_haplotypes/{{sample}}_haplotype{{hap}}.gaps.bed",
+    params:
+        script=os.path.join(BASE_DIR, "scripts", "find_gaps.py"),
+    log:
+        f"{LOG}/{{sample}}/find_haplotype_gaps{{hap}}.log",
+    threads: RES["find_gaps"]["threads"]
+    resources:
+        mem_mb=scaled("find_gaps", "mem_mb"),
+        runtime=scaled("find_gaps", "runtime"),
+        slurm_partition=partition("find_gaps"),
+    shell:
+        "python {params.script} --fasta {input.fa} --output {output.bed} 2> {log}"
+
+
+# Step 4: flag, don't force
+rule flag_loci:
+    input:
+        catalog=config["catalog_bed"],
+        details=rules.lift_catalog.output.details,
+        flank_check=rules.flank_check.output.table,
+        hap_fai=rules.index_haplotype.output.fai,
+        hap_gaps=rules.find_haplotype_gaps.output.bed,
+        GRCh38_gaps=rules.find_GRCh38_gaps.output.bed,
+        annotations=list(ANNOTATIONS.values()),
+    output:
+        tsv=f"{OUT}/{{sample}}/4_flags/{{sample}}_flags_haplotype{{hap}}.tsv",
+    params:
+        script=os.path.join(BASE_DIR, "scripts", "flag_loci.py"),
+        annotations=" ".join(f"--annotation {name}={path}" for name, path in ANNOTATIONS.items()),
+        contig_end_distance=FLAGS.get("contig_end_distance", 10000),
+        gap_distance=FLAGS.get("gap_distance", 10000),
+        GRCh38_gap_distance=FLAGS.get("GRCh38_gap_distance", 500),
+        annotation_window=FLAGS.get("annotation_window", 500),
+    log:
+        f"{LOG}/{{sample}}/flag_loci_haplotype{{hap}}.log",
+    threads: RES["flag_loci"]["threads"]
+    resources:
+        mem_mb=scaled("flag_loci", "mem_mb"),
+        runtime=scaled("flag_loci", "runtime"),
+        slurm_partition=partition("flag_loci"),
+    shell:
+        "python {params.script} --catalog {input.catalog} --step2-details {input.details}"
+        " --flank-check {input.flank_check} --hap-fai {input.hap_fai} --hap-gaps {input.hap_gaps}"
+        " --GRCh38-gaps {input.GRCh38_gaps} {params.annotations} --contig-end-distance {params.contig_end_distance}"
+        " --gap-distance {params.gap_distance} --GRCh38-gap-distance {params.GRCh38_gap_distance}"
+        " --annotation-window {params.annotation_window} --output {output.tsv} 2> {log}"
+
+
+# Step 5: GRCh38 index for mapping haplotype flanks back (map-hifi settings differ from the asm5 index)
+rule index_GRCh38_hifi:
+    input:
+        fa=config["GRCh38_fa"],
+    output:
+        mmi=f"{REF_DIR}/{GRCH38_NAME}.map-hifi.mmi",
+    log:
+        f"{LOG}/index_GRCh38.map-hifi.log",
+    threads: RES["index_GRCh38"]["threads"]
+    resources:
+        mem_mb=scaled("index_GRCh38", "mem_mb"),
+        runtime=scaled("index_GRCh38", "runtime"),
+        slurm_partition=partition("index_GRCh38"),
+    shell:
+        "minimap2 -x map-hifi -t {threads} -d {output.mmi} {input.fa} 2> {log}"
+
+
+rule extract_hap_flanks:
+    input:
+        stranded=rules.lift_catalog.output.stranded,
+        fa=lambda wc: HAPLOTYPES[wc.sample][wc.hap],
+        fai=rules.index_haplotype.output.fai,
+    output:
+        fa=f"{OUT}/{{sample}}/5_qc/{{sample}}_haplotype{{hap}}.hapflanks{FLANK}.fa",
+    params:
+        script=os.path.join(BASE_DIR, "scripts", "extract_hap_flanks.py"),
+    log:
+        f"{LOG}/{{sample}}/extract_hap_flanks_haplotype{{hap}}.log",
+    threads: RES["extract_hap_flanks"]["threads"]
+    resources:
+        mem_mb=scaled("extract_hap_flanks", "mem_mb"),
+        runtime=scaled("extract_hap_flanks", "runtime"),
+        slurm_partition=partition("extract_hap_flanks"),
+    shell:
+        "python {params.script} --stranded {input.stranded} --hap-fasta {input.fa} --hap-fai {input.fai}"
+        " --flank {FLANK} --output {output.fa} 2> {log}"
+
+
+# Round trip: map the haplotype flanks back to GRCh38
+rule map_roundtrip:
+    input:
+        mmi=rules.index_GRCh38_hifi.output.mmi,
+        flanks=rules.extract_hap_flanks.output.fa,
+    output:
+        paf=f"{OUT}/{{sample}}/5_qc/{{sample}}_haplotype{{hap}}.roundtrip.paf",
+    log:
+        f"{LOG}/{{sample}}/map_roundtrip_haplotype{{hap}}.log",
+    threads: RES["map_flanks"]["threads"]
+    resources:
+        mem_mb=scaled("map_flanks", "mem_mb"),
+        runtime=scaled("map_flanks", "runtime"),
+        slurm_partition=partition("map_flanks"),
+    shell:
+        "minimap2 -cx map-hifi --secondary=yes -N 5 -t {threads} {input.mmi} {input.flanks} > {output.paf} 2> {log}"
+
+
+# Step 5: QC checks and the final catalog
+rule qc_loci:
+    input:
+        catalog=config["catalog_bed"],
+        stranded=rules.lift_catalog.output.stranded,
+        flags=rules.flag_loci.output.tsv,
+        paf=rules.map_roundtrip.output.paf,
+        ref=config["GRCh38_fa"],
+        fa=lambda wc: HAPLOTYPES[wc.sample][wc.hap],
+        fai=rules.index_haplotype.output.fai,
+    output:
+        table=f"{OUT}/{{sample}}/5_qc/{{sample}}_qc_haplotype{{hap}}.tsv",
+        final=f"{OUT}/{{sample}}/6_final/{{sample}}_final_haplotype{{hap}}.bed",
+        unmapped=f"{OUT}/{{sample}}/6_final/{{sample}}_unmapped_haplotype{{hap}}.bed",
+        summary=f"{OUT}/{{sample}}/5_qc/{{sample}}_summary_haplotype{{hap}}.tsv",
+    params:
+        script=os.path.join(BASE_DIR, "scripts", "qc_loci.py"),
+        min_mapq=QC.get("min_mapq", 20),
+        near_equal_ratio=QC.get("near_equal_ratio", 0.95),
+        max_divergence=QC.get("max_divergence", 0.02),
+        min_coverage=QC.get("min_coverage", 0.9),
+        tolerance=QC.get("tolerance", 10),
+        flank_check_length=QC.get("flank_check_length", 10),
+        max_flank_edits=QC.get("max_flank_edits", 2),
+    log:
+        f"{LOG}/{{sample}}/qc_loci_haplotype{{hap}}.log",
+    threads: RES["qc_loci"]["threads"]
+    resources:
+        mem_mb=scaled("qc_loci", "mem_mb"),
+        runtime=scaled("qc_loci", "runtime"),
+        slurm_partition=partition("qc_loci"),
+    shell:
+        "python {params.script} --catalog {input.catalog} --stranded {input.stranded} --flags {input.flags}"
+        " --roundtrip-paf {input.paf} --ref-fasta {input.ref} --hap-fasta {input.fa} --hap-fai {input.fai}"
+        " --sample {wildcards.sample} --haplotype {wildcards.hap}"
+        " --table {output.table} --final {output.final} --unmapped {output.unmapped} --summary {output.summary}"
+        " --min-mapq {params.min_mapq} --near-equal-ratio {params.near_equal_ratio}"
+        " --max-divergence {params.max_divergence} --min-coverage {params.min_coverage}"
+        " --tolerance {params.tolerance} --flank-check-length {params.flank_check_length}"
+        " --max-flank-edits {params.max_flank_edits} 2> {log}"
+
+
+rule final_summary:
+    input:
+        expand(f"{OUT}/{{sample}}/5_qc/{{sample}}_summary_haplotype{{hap}}.tsv", sample=SAMPLES, hap=["1", "2"]),
+    output:
+        f"{OUT}/final_summary.tsv",
+    localrule: True
+    run:
+        with open(output[0], "w") as out:
+            for i, path in enumerate(input):
+                with open(path) as f:
+                    header = f.readline()
+                    if i == 0:
+                        out.write(header)
+                    out.writelines(f)
+
+
+# Record of this run, kept with the outputs: settings actually used (config values, with defaults filled in), the
+# haplotype FASTAs chosen for each sample, the catalog's md5 and software versions. Rewritten when settings or samples
+# change.
+def run_settings():
+    settings = {
+        "pipeline_version": PIPELINE_VERSION,
+        "run_name": RUN,
+        "GRCh38_fa": config["GRCh38_fa"],
+        "catalog_bed": config["catalog_bed"],
+        "minimap2_preset": PRESET,
+        "flank_check.flank": FLANK,
+    }
+    for rule_name, section in (("one_to_one", "one_to_one"), ("lift_catalog", "lift"), ("flank_check", "flank_check"),
+                               ("flag_loci", "flags"), ("qc_loci", "qc")):
+        for key, value in getattr(rules, rule_name).params.items():
+            if key not in ("script", "annotations"):
+                settings[f"{section}.{key}"] = value
+    for name, path in ANNOTATIONS.items():
+        settings[f"flags.annotations.{name}"] = path
+    for sample in SAMPLES:
+        for hap in ("1", "2"):
+            settings[f"sample.{sample}.haplotype{hap}"] = HAPLOTYPES[sample][hap]
+    return settings
+
+
+rule run_info:
+    output:
+        f"{OUT}/run_info.tsv",
+    params:
+        # a function, so that braces in paths or settings are not read as wildcards
+        settings=lambda wildcards: json.dumps(run_settings()),
+    localrule: True
+    run:
+        import datetime
+        import hashlib
+        import platform
+        import subprocess
+
+        def first_line(cmd):
+            try:
+                return subprocess.run(cmd, capture_output=True, text=True).stdout.strip().splitlines()[0]
+            except (OSError, IndexError):
+                return "not found"
+
+        md5 = hashlib.md5()
+        with open(config["catalog_bed"], "rb") as f:
+            for chunk in iter(lambda: f.read(1 << 20), b""):
+                md5.update(chunk)
+        try:
+            import numpy
+            numpy_version = numpy.__version__
+        except ImportError:
+            numpy_version = "not found"
+        from snakemake import __version__ as snakemake_version
+
+        settings = json.loads(params.settings)
+        rows = [(key, settings.pop(key)) for key in ("pipeline_version", "run_name", "minimap2_preset")]
+        rows.append(("date", datetime.datetime.now().isoformat(timespec="seconds")))
+        rows += list(settings.items())
+        rows += [
+            ("catalog_md5", md5.hexdigest()),
+            ("software.minimap2", first_line(["minimap2", "--version"])),
+            ("software.samtools", first_line(["samtools", "--version"])),
+            ("software.snakemake", snakemake_version),
+            ("software.python", platform.python_version()),
+            ("software.numpy", numpy_version),
+        ]
+        with open(output[0], "w") as out:
+            out.write("key\tvalue\n")
+            for key, value in rows:
+                out.write(f"{key}\t{value}\n")

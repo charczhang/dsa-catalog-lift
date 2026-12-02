@@ -1,0 +1,93 @@
+# Slurm resources per rule: threads, mem_mb, runtime (minutes) and slurm_partition (comma-separated list).
+# The pipeline was written for and run on a Slurm cluster. Resources are estimated based on the study.
+# Partition names and limits are those of the cluster used; replace them with your cluster's partitions and limits.
+# Without Slurm, run Snakemake with --cores N instead of --executor slurm; the partition settings are then ignored.
+
+resources:
+  index_GRCh38:
+    threads: 4
+    mem_mb: 32000
+    runtime: 60
+    slurm_partition: "short"
+  align_GRCh38:
+    threads: 8
+    mem_mb: 48000
+    runtime: 120
+    slurm_partition: "short"
+  index_haplotype:
+    threads: 1
+    mem_mb: 4000
+    runtime: 30
+    slurm_partition: "short"
+  summarize_alignment:
+    threads: 1
+    mem_mb: 4000
+    runtime: 30
+    slurm_partition: "short"
+  one_to_one:
+    threads: 1
+    mem_mb: 4000
+    runtime: 30
+    slurm_partition: "short"
+  lift_catalog:
+    threads: 1
+    mem_mb: 6000
+    runtime: 60
+    slurm_partition: "short"
+  extract_flanks:
+    threads: 1
+    mem_mb: 4000
+    runtime: 30
+    slurm_partition: "short"
+  map_flanks:
+    threads: 4
+    mem_mb: 32000
+    runtime: 30
+    slurm_partition: "short"
+  flank_check:
+    threads: 1
+    mem_mb: 8000
+    runtime: 30
+    slurm_partition: "short"
+  find_gaps:
+    threads: 1
+    mem_mb: 6000
+    runtime: 30
+    slurm_partition: "short"
+  flag_loci:
+    threads: 1
+    mem_mb: 4000
+    runtime: 30
+    slurm_partition: "short"
+  extract_hap_flanks:
+    threads: 1
+    mem_mb: 6000
+    runtime: 30
+    slurm_partition: "short"
+  qc_loci:
+    threads: 1
+    mem_mb: 8000
+    runtime: 60
+    slurm_partition: "short"
+
+# On each retry, mem_mb and runtime are multiplied by retry_multiplier ** (attempt - 1)
+retry_multiplier: 2
+
+# A partition is dropped from a rule's slurm_partition list when the job's (scaled) resources exceed its limits.
+# runtime in minutes, mem_mb in MB. Partitions not listed here have no limits.
+partition_limits:
+  short:
+    max_threads: 20
+    max_mem_mb: 257024
+    max_runtime: 720
+  medium:
+    max_threads: 20
+    max_mem_mb: 257024
+    max_runtime: 7200
+  long:
+    max_threads: 20
+    max_mem_mb: 257024
+    max_runtime: 43200
+
+# Used when none of a rule's partitions fit
+fallback_partition: "medium"

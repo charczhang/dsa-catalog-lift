@@ -1,0 +1,56 @@
+Columns of alignment_summary.tsv
+================================
+
+One row per sample and haplotype, summarizing that haplotype's alignment to GRCh38:
+  minimap2 -cx asm5 --cs --secondary=no GRCh38_no_alt.asm5.mmi <haplotype FASTA>
+  (output: <run_name>/<sample>/1_alignments/<sample>_haplotype{1,2}.paf; made by scripts/summarize_paf.py)
+
+Terms used below
+  primary alignment   a PAF record with tp:A:P. With --secondary=no the PAF has no secondary alignments
+                      (tp:A:S), so this covers each contig's main alignments and its supplementary alignments
+                      (other pieces of the contig aligned elsewhere, e.g. across a breakpoint).
+  aligned bases       counted on the haplotype side of each primary alignment (query end - query start),
+                      unless a column says otherwise. Used as the weight for the de_* and mapq_* fractions.
+  divergence (de)     minimap2's de:f tag: gap-compressed per-base divergence,
+                      (mismatches + number of indels) / (aligned bases + number of indels).
+                      Each indel counts once regardless of its length.
+
+ #  Column               Meaning
+--  -------------------  ------------------------------------------------------------------------------------------
+ 1  sample               DSA sample name (its key under dsas in the config)
+ 2  haplotype            1 or 2, as listed in the config (dsas: <sample>: haplotype1 / haplotype2)
+ 3  preset               minimap2 preset used (asm5, asm10 or asm20)
+ 4  hap_length           total length of the haplotype FASTA in bp (from its .fai)
+ 5  hap_contigs          number of contigs in the haplotype FASTA
+ 6  n_primary            number of primary alignments (tp:A:P)
+ 7  n_inversion          number of inversion alignments (tp:A:I): pieces minimap2 aligns in the opposite
+                         orientation inside a longer alignment. Not counted in any other column.
+ 8  hap_aligned_bp       haplotype bases covered by at least one primary alignment (each base counted once)
+ 9  hap_aligned_frac     hap_aligned_bp / hap_length
+10  GRCh38_aligned_bp    GRCh38 bases covered by at least one primary alignment (each base counted once)
+11  GRCh38_aligned_frac  GRCh38_aligned_bp / number of non-N bases in GRCh38_no_alt.fa (2,934,876,545)
+12  GRCh38_multi_bp      GRCh38 bases covered by more than one primary alignment (each base counted once).
+                         These GRCh38 positions have more than one counterpart on the haplotype, so they are not
+                         1:1 (e.g. a segmental duplication with an extra copy, or overlapping alignment ends).
+13  mean_de              mean divergence in %, weighted by aligned bases
+14  de_lt0.1pct          fraction of aligned bases in alignments with de < 0.1%
+15  de_0.1-0.5pct        fraction with 0.1% <= de < 0.5%
+16  de_0.5-1pct          fraction with 0.5% <= de < 1%
+17  de_1-5pct            fraction with 1% <= de < 5%
+18  de_ge5pct            fraction with de >= 5%
+19  mapq_lt5             fraction of aligned bases in alignments with MAPQ < 5
+20  mapq_5-19            fraction with 5 <= MAPQ < 20
+21  mapq_20-59           fraction with 20 <= MAPQ < 60
+22  mapq_60              fraction with MAPQ = 60 (the maximum)
+
+The de_* fractions add up to 1, as do the mapq_* fractions. Each alignment's de and MAPQ apply to all of its
+bases, so a fraction describes how much aligned sequence sits in alignments of that kind, not per-base values.
+
+Reading the table
+  - mean_de and the de_* columns show whether the preset suits the data: asm5 is meant for ~0.1% divergence.
+    Values around 0.2% with most bases below 0.5% support asm5.
+  - hap_aligned_frac and GRCh38_aligned_frac show how much of each side aligns. Unaligned sequence is mostly
+    centromeric satellites, acrocentric short arms, and sex chromosomes absent from that haplotype. In males the
+    haplotype carrying chrY has no chrX, so ~156 Mb of GRCh38 chrX has nothing to align to and its
+    GRCh38_aligned_frac is lower (~0.93 vs ~0.98 for the chrX-carrying haplotype).
+  - GRCh38_multi_bp is the amount of GRCh38 that a later 1:1 filtering step has to exclude or flag.

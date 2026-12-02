@@ -1,0 +1,106 @@
+# Example run configuration. Replace every /path/to/... with real paths; keep the settings blocks unchanged to
+# reproduce the published catalogs (these are the settings used for all DSAs in the study).
+#
+# Relative paths are resolved from the Snakemake working directory (work_dirs/<run_name>), so use absolute paths.
+
+# Name of the output subfolder (output_folder/<run_name>/) and of the work folder used by run_snakemake.slurm
+run_name: example
+
+# GRCh38 FASTA the haplotypes are aligned to: uncompressed (not .gz), with a samtools faidx index (<GRCh38_fa>.fai)
+# next to it. Chromosome names must match the catalog's (e.g. chr1). The study used GRCh38 without alt contigs.
+GRCh38_fa: /path/to/GRCh38_no_alt.fa
+
+# GRCh38 tandem repeat catalog in TRGT format: tab-separated chrom, start, end, ID=<unique id>;MOTIFS=...;STRUC=<TR>
+# (ID= first in the fourth column)
+catalog_bed: /path/to/catalog.trgt.bed
+
+# Each DSA's two haplotype FASTAs: {sample name: {haplotype1: FASTA, haplotype2: FASTA}}. The sample name is used in
+# output folder and file names. If a FASTA's contig names follow PanSN (<sample>#<haplotype>#<contig>, e.g.
+# SAMPLE_A#1#contig1), the pipeline checks that the haplotype number matches haplotype1 / haplotype2 and stops if the
+# files are swapped. To see which haplotype a FASTA holds: head -1 <FASTA>
+dsas:
+  SAMPLE_A:
+    haplotype1: /path/to/DSAs/SAMPLE_A/SAMPLE_A.hap1.fa
+    haplotype2: /path/to/DSAs/SAMPLE_A/SAMPLE_A.hap2.fa
+  SAMPLE_B:
+    haplotype1: /path/to/DSAs/SAMPLE_B/SAMPLE_B.hap1.fa
+    haplotype2: /path/to/DSAs/SAMPLE_B/SAMPLE_B.hap2.fa
+
+# Optional output locations (defaults: output_folder/, logs/ and reference/ in the pipeline directory)
+# output_dir: /path/to/output_folder
+# log_dir: /path/to/logs
+# reference_dir: /path/to/reference      # GRCh38 minimap2 indexes, GRCh38 gaps, catalog flanks
+
+# minimap2 preset for haplotype-to-GRCh38 alignment; recorded in run_info.tsv and alignment_summary.tsv
+minimap2_preset: asm5
+
+# Step 1: alignments used for 1:1 blocks: primary alignments with MAPQ >= min_mapq and length >= min_length bp
+one_to_one:
+  min_mapq: 5
+  min_length: 10000
+
+# Step 2: lift by flanks (scripts/lift_catalog.py; defaults shown)
+lift:
+  # if a flank base is not in a 1:1 block (e.g. deleted on the haplotype), use the nearest aligned base up to this
+  # many bases further out
+  max_anchor_shift: 10
+  # how far (bp) from where minimap2 placed an indel to look for equivalent positions (same sequences), to decide
+  # whether an indel just outside a locus belongs to it
+  max_shift_distance: 100
+  # indels shorter than this that are not motif copies are allowed ("short")
+  min_classify_length: 20
+  # pure STR change: motif fraction >= str_min_motif_fraction and match at the motif's period >= str_min_period_match
+  str_min_motif_fraction: 0.8
+  str_min_period_match: 0.85
+  # other indels: if the sequence repeats with a period of 2 to max_period bp and at least min_periodicity of its
+  # positions match at that period, it is a compound repeat (rejected); otherwise non-repeat (rejected)
+  min_periodicity: 0.55
+  max_period: 100
+  # loci longer than this on the haplotype cannot be spanned by PacBio HiFi reads (~15-20 kb)
+  max_hifi_length: 10000
+
+# Step 3: independent check by flank sequence (scripts/flank_check.py; defaults shown)
+flank_check:
+  # bp of GRCh38 sequence on each side of a locus, mapped to the haplotype (also the length used in step 5)
+  flank: 500
+  # each flank needs a hit with MAPQ >= min_mapq ...
+  min_mapq: 20
+  # ... and no second hit scoring >= near_equal_ratio x the best one ("two near-equal hits")
+  near_equal_ratio: 0.95
+  # ... with divergence (minimap2 de) <= max_divergence and >= min_coverage of the flank aligned
+  max_divergence: 0.02
+  min_coverage: 0.9
+  # largest distance (bp) allowed between the two flank hits, i.e. the locus length they imply
+  max_span: 10000
+  # a step 2 boundary may lie this many bp outside the range the flank anchors allow (anchor + clipped bases)
+  tolerance: 10
+  # also confirmed if the flanks enclose step 2's interval and each boundary is at most this many bp further
+  # inside than the clipped bases explain (a neighbouring repeat that changes length); step 5 checks exact bases
+  max_bracket_extra: 50
+
+# Step 4: flag, don't force (scripts/flag_loci.py; defaults shown)
+flags:
+  contig_end_distance: 10000
+  gap_distance: 10000
+  GRCh38_gap_distance: 500
+  # region labels (information only): locus or its flanks (+/- annotation_window bp) overlapping GRCh38 regions.
+  # By default these are the segdup and satellite BEDs in annotations/ of this release (see annotations/README.md).
+  # To use other BEDs, list them as {label: BED}; "annotations: {}" turns the labels off.
+  annotation_window: 500
+  # annotations:
+  #   segdup: /path/to/GRCh38_segdups.bed
+  #   satellite: /path/to/GRCh38_satellites.bed
+
+# Step 5: QC of converted loci (scripts/qc_loci.py; defaults shown)
+qc:
+  # round trip: each haplotype flank, mapped back to GRCh38, must meet the same criteria as in flank_check
+  min_mapq: 20
+  near_equal_ratio: 0.95
+  max_divergence: 0.02
+  min_coverage: 0.9
+  # round trip must return within this many bp of the original GRCh38 boundaries
+  tolerance: 10
+  # haplotype flanks next to the interval must match GRCh38's within max_flank_edits per side
+  # (edit distance: mismatches, insertions and deletions)
+  flank_check_length: 10
+  max_flank_edits: 2
